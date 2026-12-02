@@ -26,6 +26,10 @@ import java.util.Set;
  * 같은 모델 재시도 대신 가벼운 모델로 바로 바꾼다.
  * 400도 모델마다 따로인 거부(일일 한도 초과, 모델이 받지 않는 설정 등)일 수 있어 다음 모델로 넘어간다.
  * 단 API 키 문제는 어느 모델이든 같으므로 바로 실패한다.
+ *
+ * gemini.proxy-url이 있으면 Google 대신 중계 서버(프론트 Vercel 함수 api/gemini-proxy.js)로 보낸다.
+ * Google이 Render 싱가포르 서버 요청을 "지원하지 않는 위치"로 거부해서 미국에서 대신 보내게 한다.
+ * 중계 서버가 API 키를 갖고 있고, 여기서는 나눠 가진 비밀 값(gemini.proxy-secret)만 보낸다.
  */
 @Component
 public class GeminiClient {
@@ -40,15 +44,21 @@ public class GeminiClient {
     private final ObjectMapper mapper;
     private final String apiKey;
     private final List<String> models;
+    private final String proxyUrl;
+    private final String proxySecret;
 
     public GeminiClient(
             ObjectMapper mapper,
             @Value("${gemini.api.key:}") String apiKey,
             @Value("${gemini.model:gemini-3.5-flash}") String model,
-            @Value("${gemini.fallback-models:}") String fallbackModels
+            @Value("${gemini.fallback-models:}") String fallbackModels,
+            @Value("${gemini.proxy-url:}") String proxyUrl,
+            @Value("${gemini.proxy-secret:}") String proxySecret
     ) {
         this.mapper = mapper;
         this.apiKey = apiKey == null ? "" : apiKey;
+        this.proxyUrl = proxyUrl == null ? "" : proxyUrl.trim();
+        this.proxySecret = proxySecret == null ? "" : proxySecret.trim();
         Set<String> ordered = new LinkedHashSet<>();
         ordered.add(model.trim());
         for (String m : fallbackModels.split(",")) {
@@ -58,7 +68,22 @@ public class GeminiClient {
     }
 
     public boolean configured() {
-        return !apiKey.isBlank();
+        return usesProxy() ? !proxySecret.isBlank() : !apiKey.isBlank();
+    }
+
+    boolean usesProxy() {
+        return !proxyUrl.isBlank();
+    }
+
+    // 중계 서버: {proxyUrl}?model={model}, 아니면 Google generateContent 주소
+    URI endpoint(String model) {
+        if (usesProxy()) {
+            String separator = proxyUrl.contains("?") ? "&" : "?";
+            return URI.create(proxyUrl + separator + "model="
+                    + java.net.URLEncoder.encode(model, java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return URI.create("https://generativelanguage.googleapis.com/v1beta/models/"
+                + model + ":generateContent");
     }
 
     /**
@@ -67,17 +92,17 @@ public class GeminiClient {
      */
     public String generateText(Map<String, Object> body) {
         if (!configured()) {
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "GEMINI_API_KEY가 필요합니다.");
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, usesProxy()
+                    ? "GEMINI_PROXY_SECRET가 필요합니다." : "GEMINI_API_KEY가 필요합니다.");
         }
         List<String> failures = new ArrayList<>(); // 응답용: 모델:상태
         List<String> details = new ArrayList<>();  // 로그용: 거부 사유까지
         for (String model : models) {
-            URI uri = URI.create("https://generativelanguage.googleapis.com/v1beta/models/"
-                    + model + ":generateContent");
             try {
-                String raw = client.post().uri(uri)
-                        .header("x-goog-api-key", apiKey)
-                        .body(body).retrieve().body(String.class);
+                RestClient.RequestBodySpec request = client.post().uri(endpoint(model));
+                if (usesProxy()) request.header("x-buxby-proxy-secret", proxySecret);
+                else request.header("x-goog-api-key", apiKey);
+                String raw = request.body(body).retrieve().body(String.class);
                 JsonNode root = mapper.readTree(raw);
                 String text = root.path("candidates").path(0).path("content")
                         .path("parts").path(0).path("text").asText("");
