@@ -30,6 +30,11 @@ public class AlarmReservation {
     public String transitOutcome; // MISSED / ASSUMED_SUCCESS
     public LocalDateTime transitOutcomeAt;
     public Integer learnedBufferMinutes;
+    // 버스 지연으로 미룬 알람 (/api/alarm-reservations/{id}/postpone). 미루지 않았으면 모두 null
+    public LocalDateTime originalWakeTime;
+    public LocalDateTime originalLeaveHomeTime;
+    public Integer postponedMinutes;
+    public String postponeReason;
 
     protected AlarmReservation() {}
     public AlarmReservation(String userId, String destination, LocalDateTime arrival,
