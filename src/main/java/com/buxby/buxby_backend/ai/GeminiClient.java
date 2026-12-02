@@ -24,12 +24,17 @@ import java.util.Set;
  * Gemini generateContent 호출. 기본 모델이 혼잡(429/503)하거나 응답이 없거나 사라졌으면(404)
  * 다음 모델로 넘어간다. Gemini는 혼잡할 때 같은 모델을 다시 불러도 대부분 다시 실패해서
  * 같은 모델 재시도 대신 가벼운 모델로 바로 바꾼다.
+ * 400도 모델마다 따로인 거부(일일 한도 초과, 모델이 받지 않는 설정 등)일 수 있어 다음 모델로 넘어간다.
+ * 단 API 키 문제는 어느 모델이든 같으므로 바로 실패한다.
  */
 @Component
 public class GeminiClient {
 
     private static final Logger log = LoggerFactory.getLogger(GeminiClient.class);
-    private static final Set<Integer> TRY_NEXT_MODEL = Set.of(404, 429, 500, 502, 503, 504);
+    private static final Set<Integer> TRY_NEXT_MODEL = Set.of(400, 404, 429, 500, 502, 503, 504);
+    // 어느 모델로 바꿔도 같은 결과인 키 오류 (Gemini 오류 응답 details[].reason)
+    private static final Set<String> KEY_ERRORS = Set.of(
+            "API_KEY_INVALID", "API_KEY_EXPIRED", "API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED");
 
     private final RestClient client = HttpClients.create(HttpClients.AI_READ_TIMEOUT);
     private final ObjectMapper mapper;
@@ -58,13 +63,14 @@ public class GeminiClient {
 
     /**
      * 요청 본문(contents, generationConfig 등)을 보내고 첫 후보의 텍스트를 돌려준다.
-     * 모든 모델이 혼잡하면 503, 그 밖의 실패는 502.
+     * 모든 모델이 실패하면 503, API 키 오류나 대체 모델로 넘어가지 않는 실패(401·403 등)는 502.
      */
     public String generateText(Map<String, Object> body) {
         if (!configured()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "GEMINI_API_KEY가 필요합니다.");
         }
-        List<String> failures = new ArrayList<>();
+        List<String> failures = new ArrayList<>(); // 응답용: 모델:상태
+        List<String> details = new ArrayList<>();  // 로그용: 거부 사유까지
         for (String model : models) {
             URI uri = URI.create("https://generativelanguage.googleapis.com/v1beta/models/"
                     + model + ":generateContent");
@@ -77,27 +83,72 @@ public class GeminiClient {
                         .path("parts").path(0).path("text").asText("");
                 if (text.isBlank()) {
                     failures.add(model + ":EMPTY");
+                    details.add(model + ":EMPTY");
                     continue;
                 }
-                if (!failures.isEmpty()) log.warn("Gemini 대체 모델 사용: {} (실패: {})", model, failures);
+                if (!details.isEmpty()) log.warn("Gemini 대체 모델 사용: {} (실패: {})", model, details);
                 return text;
             } catch (RestClientResponseException e) {
                 int status = e.getStatusCode().value();
-                // 응답 본문은 남기지 않는다 (요청 정보가 들어 있을 수 있음)
+                // 응답 본문 전체는 남기지 않고 Google이 알려 준 거부 사유만 남긴다
+                ErrorReason reason = errorReason(e.getResponseBodyAsString());
                 failures.add(model + ":" + status);
-                if (!TRY_NEXT_MODEL.contains(status)) {
-                    log.warn("Gemini 요청 실패: {}", failures);
+                details.add(model + ":" + status + reason.label());
+                if (!TRY_NEXT_MODEL.contains(status) || reason.keyError()) {
+                    log.warn("Gemini 요청 실패: {}", details);
                     throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
                             "Gemini API 요청에 실패했습니다 (HTTP " + status + ").", e);
                 }
             } catch (ResourceAccessException e) {
                 failures.add(model + ":TIMEOUT");
+                details.add(model + ":TIMEOUT");
             } catch (Exception e) {
                 failures.add(model + ":" + e.getClass().getSimpleName());
+                details.add(model + ":" + e.getClass().getSimpleName());
             }
         }
-        log.warn("Gemini 모든 모델 실패: {}", failures);
+        log.warn("Gemini 모든 모델 실패: {}", details);
+        // 400은 키 오류 말고는 대체 모델로 넘어가므로, 모두 실패하면 '혼잡'과 같은 안내를 한다
         throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
                 "AI 서버가 혼잡합니다. 잠시 후 다시 시도하세요. " + failures);
+    }
+
+    /** Gemini 오류 응답에서 꺼낸 거부 사유 (status·reason·짧은 message). 사용자 입력은 담지 않는다 */
+    record ErrorReason(String status, String reason, String message) {
+        boolean keyError() {
+            return reason != null && KEY_ERRORS.contains(reason);
+        }
+
+        String label() {
+            StringBuilder b = new StringBuilder();
+            if (status != null) b.append("/").append(status);
+            if (reason != null) b.append("/").append(reason);
+            if (message != null) b.append(" (").append(message).append(")");
+            return b.toString();
+        }
+    }
+
+    // {"error":{"code":400,"message":"...","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}
+    static ErrorReason errorReason(String body) {
+        try {
+            JsonNode error = new ObjectMapper().readTree(body == null ? "" : body).path("error");
+            String status = error.path("status").asText(null);
+            String reason = null;
+            for (JsonNode detail : error.path("details")) {
+                if (detail.hasNonNull("reason")) {
+                    reason = detail.path("reason").asText();
+                    break;
+                }
+            }
+            String message = error.path("message").asText(null);
+            if (message != null) {
+                message = message.replaceAll("\\s+", " ").trim();
+                if (message.length() > 160) message = message.substring(0, 160) + "…";
+                if (message.isEmpty()) message = null;
+            }
+            return new ErrorReason(status, reason, message);
+        } catch (Exception e) {
+            return new ErrorReason(null, null, null);
+        }
     }
 }
