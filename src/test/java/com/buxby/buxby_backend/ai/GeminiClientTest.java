@@ -47,4 +47,29 @@ class GeminiClientTest {
         assertThat(reason.label()).isEmpty();
         assertThat(GeminiClient.errorReason(null).label()).isEmpty();
     }
+
+    private static GeminiClient client(String key, String proxyUrl, String secret) {
+        return new GeminiClient(new com.fasterxml.jackson.databind.ObjectMapper(), key,
+                "gemini-3.5-flash", "gemini-flash-lite-latest", proxyUrl, secret);
+    }
+
+    @Test
+    void directCallsGoogle() {
+        GeminiClient gemini = client("key", "", "");
+        assertThat(gemini.usesProxy()).isFalse();
+        assertThat(gemini.configured()).isTrue();
+        assertThat(gemini.endpoint("gemini-3.5-flash").toString())
+                .isEqualTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent");
+    }
+
+    @Test
+    void proxyNeedsOnlySecret() {
+        GeminiClient gemini = client("", "https://buxby.vercel.app/api/gemini-proxy", "secret");
+        assertThat(gemini.usesProxy()).isTrue();
+        assertThat(gemini.configured()).isTrue();
+        assertThat(gemini.endpoint("gemini-flash-lite-latest").toString())
+                .isEqualTo("https://buxby.vercel.app/api/gemini-proxy?model=gemini-flash-lite-latest");
+
+        assertThat(client("key", "https://buxby.vercel.app/api/gemini-proxy", "").configured()).isFalse();
+    }
 }
