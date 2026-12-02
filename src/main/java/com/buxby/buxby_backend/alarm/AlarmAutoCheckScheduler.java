@@ -162,6 +162,8 @@ public class AlarmAutoCheckScheduler {
                     alarm.scheduleUpdatedAt = now;
                     alarm.status = "PENDING_CLIENT";
                     alarm.autoCheckStatus = "UPDATED_CLIENT_RESCHEDULE_REQUIRED";
+                    // 이동 시간이 늘어 앞당겼으면 버스 지연으로 미뤄 둔 기록은 더 이상 맞지 않는다
+                    AlarmPostponeController.clearPostpone(alarm);
                 } else {
                     alarm.autoCheckStatus = "TOO_LATE_TO_ADVANCE_KEEP_ORIGINAL";
                 }

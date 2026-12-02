@@ -41,6 +41,9 @@ public class AlarmSyncController {
         m.put("routeMinutes", a.routeMinutes);
         m.put("scheduleUpdatedAt", a.scheduleUpdatedAt);
         m.put("autoCheckStatus", a.autoCheckStatus);
+        m.put("postponedMinutes", a.postponedMinutes);
+        m.put("originalWakeTime", a.originalWakeTime);
+        m.put("originalLeaveHomeTime", a.originalLeaveHomeTime);
         m.put("clientAction", "CANCELLED".equals(a.status) ? "CANCEL_ON_DEVICE" :
                 "FAILED".equals(a.status) ? "CHECK_MANUALLY" :
                 "SCHEDULED".equals(a.status) ? "VERIFY_DEVICE_ALARM" : "SCHEDULE_ON_DEVICE");
